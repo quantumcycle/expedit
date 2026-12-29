@@ -91,11 +91,53 @@ without crashing.
 - Automatic consumer identification
 - A consumer reads at most `WithMaxInFlight` messages at once, so a slow consumer does not hoard messages
 
+#### Choosing the group's start position
+
+When publishers and workers start independently, create the group in a deployment or startup step before
+launching the workers. For example, if a publisher adds an order before the first worker starts, the group
+should still see it. Use `StartFromBeginning` to include all retained entries, or create the group with
+`StartFromLatest` **before** starting the publisher.
+
+In this example, `redis` is the Expedit Redis package and `goredis` is `github.com/redis/go-redis/v9`.
+
+```go
+func provisionOrders(ctx context.Context, client *goredis.Client) error {
+    _, err := redis.CreateConsumerGroup(ctx, client, "orders-stream", "order-processors", redis.StartFromBeginning)
+    return err
+}
+
+func runOrderWorker(ctx context.Context, client *goredis.Client, handler message.HandlerFunc) error {
+    worker, err := redis.NewRedisSubscriber(client, "orders-stream",
+        redis.WithExistingConsumerGroup("order-processors"))
+    if err != nil {
+        return err
+    }
+    return worker.Receive(ctx, handler)
+}
+```
+
+- `CreateConsumerGroup` creates the stream if necessary. It returns `true, nil` for a new group and
+  `false, nil` for an existing group. Retrying leaves the group's progress intact. Redis does not report
+  the original start ID, so the helper cannot check whether a previous call used the same position.
+- `StartFromBeginning` (`0`) includes the backlog. `StartFromLatest` (`$`) skips entries already present
+  at group creation. Both include entries added between group creation and the first worker's read.
+- `WithExistingConsumerGroup` never creates a stream or group. If either is missing, `Receive` returns
+  an error matching `errors.Is(err, redis.ConsumerGroupDoesntExistErr)`. Use this option on **every**
+  worker in the group. Keep creation options on the provisioning side.
+
+#### Letting the first worker create the group
+
+When using `WithConsumerGroup`, the first worker to create the group determines its position.
+The default is `StartFromLatest`, so earlier messages can be skipped. Configure all workers identically
+when using this mode. `WithConsumerGroupStartID` has no effect once the group exists.
+If the stream is missing, `Receive` returns `StreamDoesntExistErr` unless the worker uses
+`WithConsumerGroupCreateStreamIfMissing(true)`.
+
 **Example Scenario**: Order processing system with multiple worker instances
 
 ```go
 // From subscriber_test.go - Consumer group setup
-func setupConsumerGroup(client *redis.Client, stream string, groupName string) (*redis.Subscriber, error) {
+func setupConsumerGroup(client *goredis.Client, stream string, groupName string) (*redis.Subscriber, error) {
     return redis.NewRedisSubscriber(client, stream,
         redis.WithConsumerGroup(groupName),
         redis.WithConsumerGroupCreateStreamIfMissing(true),

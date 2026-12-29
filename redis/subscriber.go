@@ -15,14 +15,18 @@ import (
 
 var StreamDoesntExistErr = errors.New("stream does not exist")
 
+// ConsumerGroupDoesntExistErr is returned by Receive when a required group or its stream is missing.
+var ConsumerGroupDoesntExistErr = errors.New("consumer group does not exist")
+
 type MessageUnmarshaller func(ctx context.Context, msg *redis.XMessage) (*message.Message, error)
 
 type SubscriberOption func(*SubscriberOptions)
 
 type SubscriberOptions struct {
 	consumerGroup                      string
+	existingConsumerGroup              *string
 	consumerGroupCreateStreamIfMissing bool
-	consumerGroupStartID               StartPosition
+	consumerGroupStartID               *StartPosition
 	startID                            StartPosition
 	processingTimeout                  *time.Duration
 	metadataExtractor                  func(wrapper MessageWrapper) map[string]interface{}
@@ -34,10 +38,20 @@ type SubscriberOptions struct {
 	onAckError                         func(msg *message.Message, err error)
 }
 
-// WithConsumerGroup identifies the consumer group to which the subscriber belongs.
+// WithConsumerGroup joins the group, creating it on the first Receive if needed.
+// Use WithExistingConsumerGroup instead to keep group creation out of the workers.
 func WithConsumerGroup(group string) SubscriberOption {
 	return func(opts *SubscriberOptions) {
 		opts.consumerGroup = group
+	}
+}
+
+// WithExistingConsumerGroup joins a group without creating it or its stream.
+// Provision it with CreateConsumerGroup before starting the subscribers.
+// Do not combine it with WithConsumerGroup, WithConsumerGroupStartID or WithConsumerGroupCreateStreamIfMissing(true).
+func WithExistingConsumerGroup(group string) SubscriberOption {
+	return func(opts *SubscriberOptions) {
+		opts.existingConsumerGroup = &group
 	}
 }
 
@@ -48,12 +62,11 @@ func WithConsumerGroupCreateStreamIfMissing(create bool) SubscriberOption {
 	}
 }
 
-// WithConsumerGroupStartID is the position the consumer of a consumer group should start from
-// Using ConsumerGroupStartFromBeginning "0" means the consumer group will consume from the very first message.
-// Using ConsumerGroupStartFromLatest "$" means the consumer group will consume from the latest message.
+// WithConsumerGroupStartID only applies when WithConsumerGroup creates the group.
+// The default is StartFromLatest. It never changes an existing group's position.
 func WithConsumerGroupStartID(startID StartPosition) SubscriberOption {
 	return func(opts *SubscriberOptions) {
-		opts.consumerGroupStartID = startID
+		opts.consumerGroupStartID = &startID
 	}
 }
 
@@ -163,7 +176,6 @@ func NewRedisSubscriber(
 	}
 
 	options := SubscriberOptions{
-		consumerGroupStartID:      StartFromLatest,
 		startID:                   StartFromLatest,
 		pendingMessageIdleTimeout: 5 * time.Minute,
 		pendingMessageBatchSize:   10,
@@ -173,6 +185,15 @@ func NewRedisSubscriber(
 
 	for _, opt := range opts {
 		opt(&options)
+	}
+	if group := options.existingConsumerGroup; group != nil {
+		if *group == "" {
+			return nil, errors.New("existing consumer group name is required")
+		}
+		if options.consumerGroup != "" || options.consumerGroupCreateStreamIfMissing || options.consumerGroupStartID != nil {
+			return nil, errors.New("WithExistingConsumerGroup cannot be combined with consumer group creation options")
+		}
+		options.consumerGroup = *group
 	}
 	processingTimeout := options.pendingMessageIdleTimeout * 4 / 5
 	if options.processingTimeout != nil {
@@ -198,44 +219,66 @@ func NewRedisSubscriber(
 // group claims it once it is idle for the pending message idle timeout. Without a consumer group, acking and nacking
 // do nothing.
 func (s *Subscriber) Receive(ctx context.Context, handler message.HandlerFunc) error {
-	if err := s.createConsumerGroup(ctx); err != nil {
-		return err
+	opts := s.options
+	if opts.consumerGroup != "" && opts.existingConsumerGroup == nil {
+		start := StartFromLatest
+		if opts.consumerGroupStartID != nil {
+			start = *opts.consumerGroupStartID
+		}
+		_, err := createConsumerGroup(ctx, s.client, s.stream, opts.consumerGroup, start,
+			opts.consumerGroupCreateStreamIfMissing)
+		if err != nil {
+			return err
+		}
 	}
 	d := subscriber.NewDispatcher(handler, subscriber.DispatchOptions{
-		MaxInFlight:       s.options.maxInFlight,
+		MaxInFlight:       opts.maxInFlight,
 		ProcessingTimeout: s.processingTimeout,
-		OnAckError:        s.options.onAckError,
+		OnAckError:        opts.onAckError,
 	})
 	err := s.receive(ctx, d)
 	d.Wait()
 	if ctx.Err() != nil {
 		return nil
 	}
+	// Let the normal group reads check existence, without an extra XINFO round trip.
+	if opts.existingConsumerGroup != nil && redis.HasErrorPrefix(err, "NOGROUP") {
+		return fmt.Errorf("%w: %q on stream %q", ConsumerGroupDoesntExistErr, opts.consumerGroup, s.stream)
+	}
 	return err
 }
 
-func (s *Subscriber) createConsumerGroup(ctx context.Context) error {
-	group := s.options.consumerGroup
-	if group == "" {
-		return nil
+// CreateConsumerGroup creates a group and, if necessary, its stream. StartFromBeginning includes
+// retained messages. StartFromLatest includes only messages added after the group is created.
+// It returns false, nil if the group already exists, without changing its position.
+func CreateConsumerGroup(ctx context.Context, client *redis.Client, stream, group string, start StartPosition) (bool, error) {
+	if client == nil {
+		return false, errors.New("client is required")
 	}
+	if stream == "" || group == "" || start == "" {
+		return false, errors.New("stream, consumer group and start position are required")
+	}
+	return createConsumerGroup(ctx, client, stream, group, start, true)
+}
+
+func createConsumerGroup(ctx context.Context, client *redis.Client, stream, group string,
+	start StartPosition, createStream bool) (bool, error) {
 	var err error
-	if s.options.consumerGroupCreateStreamIfMissing {
-		err = s.client.XGroupCreateMkStream(ctx, s.stream, group, string(s.options.consumerGroupStartID)).Err()
+	if createStream {
+		err = client.XGroupCreateMkStream(ctx, stream, group, string(start)).Err()
 	} else {
-		err = s.client.XGroupCreate(ctx, s.stream, group, string(s.options.consumerGroupStartID)).Err()
+		err = client.XGroupCreate(ctx, stream, group, string(start)).Err()
 	}
 	if err == nil {
-		return nil
+		return true, nil
+	}
+	if redis.HasErrorPrefix(err, "BUSYGROUP") {
+		return false, nil
 	}
 	if strings.Contains(err.Error(), "The XGROUP subcommand requires the key to exist") {
-		return StreamDoesntExistErr
+		return false, StreamDoesntExistErr
 	}
-	//Getting this error when the consumer group already exists is fine
-	if strings.Contains(err.Error(), "BUSYGROUP") {
-		return nil
-	}
-	return err
+	return false, err
 }
 
 // receive reads and dispatches messages until ctx is done or a read fails.
